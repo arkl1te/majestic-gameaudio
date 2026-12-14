@@ -4,36 +4,28 @@
 ## (libvgmstream, the decoder foobar2000's foo_input_vgmstream is built on),
 ## built from vendor/vgmstream by tools/vgmstream.sh and linked in.
 ##
-## mpv opens `mmpvgm://N` (`prepare`), a float WAV stream decoded as it's
-## read: as long as vgmstream plays the file, its loop played over as many
-## times as Options > Game Audio says, then faded out (`setLoops`), as
-## foobar2000's component plays it. A seek is vgmstream's own, to the
-## sample.
+## The Game Audio plugin's decoder (hostapi's Decoder): a song opened plays
+## as long as vgmstream plays it, its loop played over as many times as
+## Options > Game Audio says, then faded out (`setLoops`), as foobar2000's
+## component plays it, as float frames; a seek is vgmstream's own, to the
+## frame. The player makes the WAV stream mpv reads of it (decodestream),
+## and lists a file holding several songs (an FSB, AWB or XWB bank...) as an
+## entry per song, "<file>#<n>" (decoders).
 ##
-## A file holding several songs (subsongs: an FSB, AWB or XWB bank...)
-## becomes a playlist entry per song, "<file>#<n>" (`withSubsongs`), as
-## foobar2000 lists them; `vgmFile` is the file on disk behind one.
-##
-## It's a plugin, turned off in View > Plugins... (gameAudioOn, vgmexts):
-## then `isVgmPath` is false for every path, and all of the above with it.
-##
-## mpv calls in from its own threads, opening a stream on one and closing
-## it on another: a stream uses only the C heap and vgmstream. The library's
+## The procs are called from any thread: mpv's, opening a song on one and
+## closing it on another, use only the C heap and vgmstream; the Library's
 ## probers call `probe` from theirs.
 
-import std/[locks, os, strutils, tables, times]
-import mpv, vgmexts
+import std/[locks, os, strutils, hashes]
+import ../../hostapi
+import vgmexts
+when isMainModule: import std/sequtils
 
 const
-  Protocol = "mmpvgm"
-  Slots = 16                    ## the open file, the next one, standbys...
-  LinkFile = currentSourcePath.parentDir / ".." / "vendor" / "vgmstream-build" / "link.txt"
-  IncludeDir = currentSourcePath.parentDir / ".." / "vendor" / "vgmstream" / "src"
+  LinkFile = currentSourcePath.parentDir / ".." / ".." / ".." / "vendor" / "vgmstream-build" / "link.txt"
+  IncludeDir = currentSourcePath.parentDir / ".." / ".." / ".." / "vendor" / "vgmstream" / "src"
   Linked* = fileExists(LinkFile) and not defined(noVgmstream)
     ## vgmstream built (tools/vgmstream.sh) and linked in
-  HeaderMax = 68                ## a WAVE_FORMAT_EXTENSIBLE header's bytes
-  SilenceBytes = 4096           ## past vgmstream's end, until the stream's
-  MaxEmpty = 64                 ## empty renders in a row taken as its end
 
 type
   GameLoops* = object
@@ -43,31 +35,11 @@ type
     count*, fade*, delay*: float
     ignore*: bool
 
-  VgmInfo* = object
-    ok*: bool                   ## vgmstream plays it
-    rate*, channels*: int
-    subsong*, subsongs*: int    ## the one opened (from 1) and how many; 0: none
-    samples*: int64             ## the file's own length, in samples
-    played*: int64              ## the samples played, loops and fade included
-    loops*: bool                ## it has loop points
-    loopStart*, loopEnd*: int64
-    bitrate*: int               ## bits a second, 0 unknown
-    codec*, layout*, meta*, name*: string  ## vgmstream's names; name: the song's own
-
-  Slot = object
-    id: int
-    path: array[4096, char]
-    subsong: int
-
 var
   loopsLock: Lock
   loops = GameLoops(count: 2, fade: 10, delay: 0)
-  slotLock: Lock
-  slots: array[Slots, Slot]
-  nextId = 1
 
 initLock loopsLock
-initLock slotLock
 
 proc setLoops*(l: GameLoops) =
   ## How songs that loop play, from the next one opened (their length too).
@@ -77,32 +49,10 @@ proc currentLoops(): GameLoops =
   {.cast(gcsafe).}:
     withLock loopsLock: result = loops
 
-proc extOf(path: string): string = path.splitFile.ext.toLowerAscii.strip(chars = {'.'})
-
-proc isVgmPath*(path: string): bool =
-  ## A file vgmstream may play, going by its extension (not a link); none
-  ## while the Game Audio plugin is off (gameAudioOn), so nothing here is
-  ## used then: such files go to FFmpeg, a subsong's entry is no entry.
-  gameAudioOn() and not path.contains("://") and path.extOf in VgmExtensions
-
-proc splitEntry*(s: string): tuple[file: string, subsong: int] =
-  ## "<file>#<n>" apart, the file one vgmstream may play; ("", 0) for
-  ## anything else, the file itself included.
-  let h = s.rfind('#')
-  if h <= 0 or h == s.high or not s[h + 1 .. ^1].allCharsInSet(Digits) or
-     not s[0 ..< h].isVgmPath:
-    return ("", 0)
-  try: (s[0 ..< h], s[h + 1 .. ^1].parseInt)
-  except ValueError: ("", 0)
-
-proc isSubsongEntry*(s: string): bool = s.splitEntry.file.len > 0
-
-proc subsongEntry*(file: string, n: int): string = file & "#" & $n
-
-proc vgmFile*(s: string): string =
-  ## The file on disk behind a subsong's entry; anything else as it is.
-  let (f, _) = s.splitEntry
-  if f.len > 0: f else: s
+proc loopsStamp(): int {.nimcall, gcsafe.} =
+  ## The loop settings' version: what's known of a song holds while it's the same.
+  let l = currentLoops()
+  int(hash((l.count, l.fade, l.delay, l.ignore)))
 
 proc cstr(a: openArray[char]): string =
   for c in a:
@@ -179,9 +129,7 @@ when Linked:
       libvgmstream_free(result)
       result = nil
 
-proc available*(): bool = Linked
-
-proc probe*(path: string, subsong = 0): VgmInfo {.gcsafe.} =
+proc probe*(path: string, subsong = 0): DecodedInfo {.nimcall, gcsafe.} =
   ## What vgmstream says of the file's song (from 1; 0 the first), as it
   ## would play now; ok false when it can't play it.
   when Linked:
@@ -189,308 +137,67 @@ proc probe*(path: string, subsong = 0): VgmInfo {.gcsafe.} =
     let l = openSong(path.cstring, subsong)
     if l == nil: return
     let f = l.format
-    result = VgmInfo(ok: true, rate: f.sample_rate, channels: f.channels,
-      subsong: max(1, f.subsong_index.int), subsongs: f.subsong_count,
+    result = DecodedInfo(ok: true, rate: f.sample_rate, channels: f.channels,
+      song: max(1, f.subsong_index.int), songs: f.subsong_count,
       samples: f.stream_samples, played: f.play_samples, loops: f.loop_flag,
       loopStart: f.loop_start, loopEnd: f.loop_end, bitrate: f.stream_bitrate,
-      codec: cstr(f.codec_name), layout: cstr(f.layout_name), meta: cstr(f.meta_name),
+      codec: cstr(f.codec_name), layout: cstr(f.layout_name), format: cstr(f.meta_name),
       name: cstr(f.stream_name))
-    if result.subsongs == 0: result.subsong = 0
+    if result.songs == 0: result.song = 0
     libvgmstream_free(l)
   else: discard
 
-proc duration*(i: VgmInfo): float =
-  ## Seconds it plays for, loops and fade included; 0 unknown.
-  if i.ok and i.rate > 0: i.played.float / i.rate.float else: 0.0
+# --- the decoder's procs (decodestream), any thread, no memory of Nim's --------------
 
-proc probeEntry*(entry: string): VgmInfo {.gcsafe.} =
-  ## probe of a file or a subsong's entry.
-  let (f, n) = entry.splitEntry
-  if f.len > 0: probe(f, n) else: probe(entry)
-
-# --- the app's thread: cached facts ------------------------------------------
-
-var
-  cache: Table[string, tuple[stamp: float, loops: GameLoops, info: VgmInfo]]
-
-proc stampOf(file: string): float =
-  try: getLastModificationTime(file).toUnixFloat
-  except OSError: -1
-
-proc info*(entry: string): VgmInfo =
-  ## probeEntry, kept until the file or the loop settings change (the app's
-  ## thread only).
-  let stamp = entry.vgmFile.stampOf
-  let l = currentLoops()
-  if stamp < 0: return
-  let c = cache.getOrDefault(entry, (-1.0, GameLoops(), VgmInfo()))
-  if c.stamp == stamp and c.loops == l: return c.info
-  result = probeEntry(entry)
-  if cache.len > 4096: cache.clear()
-  cache[entry] = (stamp, l, result)
-
-proc subsongTitle*(entry: string): string =
-  ## A subsong entry's name: the song's own, else "<file name> #<n>"; ""
-  ## for anything but an entry.
-  let (f, n) = entry.splitEntry
-  if f.len == 0: return ""
-  let i = entry.info
-  if i.name.len > 0: i.name else: f.splitFile.name & " #" & $n
-
-proc withSubsongs*(files: seq[string]): seq[string] =
-  ## Files as given, but one vgmstream plays with several songs in it
-  ## becomes an entry per song.
-  for f in files:
-    if not f.isVgmPath or f.isSubsongEntry or not fileExists(f):
-      result.add f
-      continue
-    let i = f.info
-    if i.ok and i.subsongs > 1:
-      for n in 1 .. i.subsongs: result.add subsongEntry(f, n)
-    else: result.add f
-
-proc entryExists*(entry: string): bool =
-  ## A subsong's entry whose file is there, with that many songs in it.
-  let (f, n) = entry.splitEntry
-  f.len > 0 and fileExists(f) and n >= 1 and n <= max(1, f.info.subsongs)
-
-proc prepare*(entry: string): string =
-  ## The stream mpv can open for a file or subsong entry; "" when vgmstream
-  ## can't play it (mpv then opens the file itself).
+proc open(file: cstring, song: cint, fmt: var DecodedFormat): pointer {.nimcall, gcsafe.} =
   when Linked:
-    let (f, n) = entry.splitEntry
-    let file = if f.len > 0: f else: entry
-    if file.len >= Slot.path.len or not entry.info.ok: return ""
-    withLock slotLock:
-      # Asked again (the next file queued, looked at every so often): the
-      # same stream, its slot kept.
-      for sl in slots:
-        if sl.id > 0 and sl.subsong == n and cstr(sl.path) == file:
-          return Protocol & "://" & $sl.id
-      let id = nextId
-      inc nextId
-      let s = slots[id mod Slots].addr
-      s[] = Slot(id: id, subsong: n)
-      copyMem(s.path[0].addr, file.cstring, file.len)
-      result = Protocol & "://" & $id
-  else: ""
-
-# --- the stream ----------------------------------------------------------------
-
-when Linked:
-  type
-    VgmStream = object
-      l: ptr Vgm
-      header: array[HeaderMax, byte]
-      headerLen: int64
-      frameBytes: int64
-      total: int64              ## bytes, header included
-      pos: int64                ## where mpv reads next
-      next: int64               ## the byte after the last one rendered
-      buf: ptr UncheckedArray[byte]  ## the render's (vgmstream's own buffer)
-      bufStart, bufLen: int64
-      ended: bool               ## vgmstream played its last: silence to the end
-
-  var silence: array[SilenceBytes, byte]
-
-  proc put32(h: var array[HeaderMax, byte], at: int, v: uint32) =
-    for i in 0 .. 3: h[at + i] = byte((v shr (8 * i)) and 0xff)
-
-  proc put16(h: var array[HeaderMax, byte], at: int, v: uint16) =
-    for i in 0 .. 1: h[at + i] = byte((v shr (8 * i)) and 0xff)
-
-  proc writeHeader(s: ptr VgmStream, rate, channels: int, layout: uint32, dataBytes: uint32) =
-    ## A float WAV's header; past stereo (or with a channel layout),
-    ## WAVE_FORMAT_EXTENSIBLE, saying which speaker each channel is for.
-    let ext = channels > 2 or layout != 0
-    # None given: the usual speakers for that many channels, as foobar2000
-    # takes them (4: two stereo pairs, front and back, as games layer them;
-    # FFmpeg's own guess, front, center and back center, would fold the
-    # second pair into the middle).
-    let layout =
-      if layout != 0: layout
-      else:
-        case channels
-        of 3: 0x7'u32        # FL FR FC
-        of 4: 0x33'u32       # FL FR BL BR
-        of 5: 0x37'u32       # FL FR FC BL BR
-        of 6: 0x3F'u32       # 5.1
-        of 8: 0x63F'u32      # 7.1
-        else: 0'u32
-    let fmtLen = if ext: 40 else: 16
-    s.headerLen = 12 + 8 + fmtLen + 8
-    for i, c in "RIFF": s.header[i] = byte(c)
-    s.header.put32(4, uint32(s.headerLen - 8) + dataBytes)
-    for i, c in "WAVEfmt ": s.header[8 + i] = byte(c)
-    s.header.put32(16, fmtLen.uint32)
-    s.header.put16(20, if ext: 0xFFFE'u16 else: 3)   # extensible / IEEE float
-    s.header.put16(22, channels.uint16)
-    s.header.put32(24, rate.uint32)
-    s.header.put32(28, uint32(rate * channels * 4))
-    s.header.put16(32, uint16(channels * 4))
-    s.header.put16(34, 32)
-    var at = 36
-    if ext:
-      s.header.put16(36, 22)                          # extension size
-      s.header.put16(38, 32)                          # valid bits
-      s.header.put32(40, layout)                      # channel mask (0: unknown)
-      # KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
-      const Guid = [0x03'u8, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71]
-      for i, b in Guid: s.header[44 + i] = b
-      at = 60
-    for i, c in "data": s.header[at + i] = byte(c)
-    s.header.put32(at + 4, dataBytes)
-
-  proc reposition(s: ptr VgmStream, at: int64) =
-    ## vgmstream to the frame holding byte `at`.
-    let frame = (at - s.headerLen) div s.frameBytes
-    # vgmstream (API 1.1.0) stays at its end after a seek: started over first.
-    if s.ended or s.l.decoder.done: libvgmstream_reset(s.l)
-    libvgmstream_seek(s.l, frame)
-    s.ended = false
-    s.next = s.headerLen + frame * s.frameBytes
-    s.bufLen = 0
-
-  proc render(s: ptr VgmStream) =
-    ## The next stretch into buf: vgmstream's, else silence.
-    var empty = 0
-    while not s.ended:
-      if libvgmstream_render(s.l) < 0:
-        s.ended = true
-        break
-      let d = s.l.decoder
-      if d.buf_bytes > 0:
-        s.buf = cast[ptr UncheckedArray[byte]](d.buf)
-        s.bufStart = s.next
-        s.bufLen = d.buf_bytes.int64
-        s.next += s.bufLen
-        return
-      inc empty
-      if d.done or empty >= MaxEmpty: s.ended = true
-    # Short of what it said it would play: silence up to the stream's end.
-    s.buf = cast[ptr UncheckedArray[byte]](silence[0].addr)
-    s.bufStart = s.next
-    s.bufLen = SilenceBytes div s.frameBytes * s.frameBytes
-    s.next += s.bufLen
-
-  proc readCb(cookie: pointer, buf: ptr UncheckedArray[byte], nbytes: uint64): int64 {.cdecl.} =
-    let s = cast[ptr VgmStream](cookie)
-    var done = 0'i64
-    let want = nbytes.int64
-    while done < want and s.pos < s.total:
-      if s.pos < s.headerLen:
-        let k = min(want - done, s.headerLen - s.pos)
-        copyMem(buf[done].addr, s.header[s.pos].addr, k)
-        s.pos += k
-        done += k
-        continue
-      if s.pos >= s.bufStart and s.pos < s.bufStart + s.bufLen:
-        let k = min(min(want - done, s.bufStart + s.bufLen - s.pos), s.total - s.pos)
-        copyMem(buf[done].addr, s.buf[s.pos - s.bufStart].addr, k)
-        s.pos += k
-        done += k
-        continue
-      # Not just ahead (a seek, or back): vgmstream's own seek.
-      if s.pos < s.next or s.pos >= s.next + 65536: s.reposition(s.pos)
-      s.render()
-    done
-
-  proc seekCb(cookie: pointer, offset: int64): int64 {.cdecl.} =
-    let s = cast[ptr VgmStream](cookie)
-    if offset < 0 or offset > s.total: return MpvErrorGeneric
-    s.pos = offset
-    offset
-
-  proc sizeCb(cookie: pointer): int64 {.cdecl.} =
-    cast[ptr VgmStream](cookie).total
-
-  proc closeCb(cookie: pointer) {.cdecl.} =
-    let s = cast[ptr VgmStream](cookie)
-    libvgmstream_free(s.l)
-    streamFree(s)
-
-  proc streamOf(l: ptr Vgm): ptr VgmStream =
-    ## A WAV stream of what vgmstream plays; nil when it plays nothing.
-    let f = l.format
-    let frameBytes = int64(f.channels) * 4
-    # WAV sizes are 32-bit: a longer song ends there (~3 hours of stereo at 48 kHz).
-    let dataBytes = min(max(0'i64, f.play_samples) * frameBytes,
-                        (high(uint32).int64 - HeaderMax) div frameBytes * frameBytes)
-    if dataBytes <= 0: return nil
-    result = streamCreate(VgmStream)
-    if result == nil: return
-    result.l = l
-    result.frameBytes = frameBytes
-    result.writeHeader(f.sample_rate, f.channels, f.channel_layout, dataBytes.uint32)
-    result.total = result.headerLen + dataBytes
-    result.next = result.headerLen
-    result.bufStart = 0
-
-  proc openCb(userData: pointer, uri: cstring, info: ptr MpvStreamCbInfo): cint {.cdecl.} =
-    # The id after "mmpvgm://", parsed without allocating.
-    const Skip = Protocol.len + 3
-    var id = 0
-    var i = Skip
-    while uri[i] in {'0' .. '9'}:
-      id = id * 10 + (ord(uri[i]) - ord('0'))
-      inc i
-    var path: array[4096, char]
-    var subsong = 0
-    var found = false
-    {.cast(gcsafe).}:
-      withLock slotLock:
-        let sl = slots[id mod Slots].addr
-        if sl.id == id:
-          path = sl.path
-          subsong = sl.subsong
-          found = true
-    if not found: return MpvErrorLoadingFailed
-    let l = openSong(cast[cstring](path[0].addr), subsong)
-    if l == nil: return MpvErrorLoadingFailed
-    let s = streamOf(l)
-    if s == nil:
-      libvgmstream_free(l)
-      return MpvErrorLoadingFailed
-    info.cookie = s
-    info.readFn = readCb
-    info.seekFn = seekCb
-    info.sizeFn = sizeCb
-    info.closeFn = closeCb
-    info.cancelFn = nil
-    0
-
-# The waveform and the ReplayGain analysis read a song as it plays: the
-# same WAV stream, read here from its start (on a thread of their own).
-
-proc renderOpen*(entry: string): pointer =
-  ## The file or subsong entry as mpv would play it, to read with
-  ## `renderRead`; nil when vgmstream can't play it.
-  when Linked:
-    let (f, n) = entry.splitEntry
-    let file = if f.len > 0: f else: entry
-    let l = openSong(file.cstring, n)
+    let l = openSong(file, song.int)
     if l == nil: return nil
-    result = streamOf(l)
-    if result == nil: libvgmstream_free(l)
+    let f = l.format
+    fmt = DecodedFormat(rate: f.sample_rate, channels: f.channels, layout: f.channel_layout,
+      frames: f.play_samples)
+    l
   else: nil
 
-proc renderRead*(r: pointer, dst: pointer, n: int): int =
-  ## Up to n of the stream's next bytes into dst (a float WAV); 0 at its end.
-  when Linked: readCb(r, cast[ptr UncheckedArray[byte]](dst), n.uint64).int
-  else: 0
-
-proc renderClose*(r: pointer) =
+proc render(h: pointer, buf: var pointer): int {.nimcall, gcsafe.} =
+  ## The next frames vgmstream renders: their bytes; 0 none this time; -1
+  ## its end (a render failing, or nothing more to come).
   when Linked:
-    if r != nil: closeCb(r)
+    let l = cast[ptr Vgm](h)
+    if libvgmstream_render(l) < 0: return -1
+    let d = l.decoder
+    if d.buf_bytes > 0:
+      buf = d.buf
+      return d.buf_bytes.int
+    if d.done: -1 else: 0
+  else: -1
 
-proc register*(h: MpvHandle) =
-  ## Lets the player open prepared vgmstream streams.
-  when Linked: discard mpv_stream_cb_add_ro(h, Protocol, nil, openCb)
+proc seek(h: pointer, frame: int64, ended: bool) {.nimcall, gcsafe.} =
+  when Linked:
+    let l = cast[ptr Vgm](h)
+    # vgmstream (API 1.1.0) stays at its end after a seek: started over first.
+    if ended or l.decoder.done: libvgmstream_reset(l)
+    libvgmstream_seek(l, frame)
+
+proc close(h: pointer) {.nimcall, gcsafe.} =
+  when Linked:
+    if h != nil: libvgmstream_free(cast[ptr Vgm](h))
+
+proc gameDecoder*(): Decoder =
+  ## Game Audio's decoder, its extensions those gathered with a folder's
+  ## files but the names other files use too (VgmNoScanExtensions).
+  var scan: seq[string]
+  for e in VgmExtensions:
+    if e notin VgmNoScanExtensions: scan.add e
+  Decoder(name: "vgmstream", kind: "Game audio", exts: @VgmExtensions, scanExts: scan,
+    usualExts: @UsualExtensions, available: Linked,
+    probe: probe, open: open, render: render, seek: seek, close: close, stamp: loopsStamp)
 
 when isMainModule:
-  # `nim c -r src/vgm.nim`: the extensions vgmstream's list has that
-  # vgmexts.nim doesn't sort, and the other way around (after a new pin).
-  # `nim c -r src/vgm.nim FILE...`: what vgmstream says of each file.
+  # `nim c -r src/plugins/gameaudio/vgm.nim`: the extensions vgmstream's
+  # list has that vgmexts.nim doesn't sort, and the other way around (after
+  # a new pin). With FILE...: what vgmstream says of each file (of each of
+  # its songs).
   when Linked:
     if paramCount() == 0:
       var n: cint
@@ -504,7 +211,10 @@ when isMainModule:
       for e in VgmExtensions:
         if e notin listed: echo "no longer vgmstream's: ", e
     for k in 1 .. paramCount():
-      for e in @[paramStr(k)].withSubsongs:
-        let i = e.probeEntry
-        echo e, ": ", i, " ", formatFloat(i.duration, ffDecimal, 3), " s"
+      let f = paramStr(k)
+      let first = probe(f)
+      for n in (if first.songs > 1: toSeq(1 .. first.songs) else: @[0]):
+        let i = if n == 0: first else: probe(f, n)
+        let d = if i.ok and i.rate > 0: i.played.float / i.rate.float else: 0.0
+        echo (if n == 0: f else: f & "#" & $n), ": ", i, " ", formatFloat(d, ffDecimal, 3), " s"
   else: echo "vgmstream isn't built (tools/vgmstream.sh)"
