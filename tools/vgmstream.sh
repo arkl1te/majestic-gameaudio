@@ -4,10 +4,15 @@
 # library links in: vendor/vgmstream-build. Sourced by build.sh, which builds it
 # again only when the pinned commit or this script changes.
 #
-# Its codecs come from the system's libraries (mpg123, libvorbis, FFmpeg,
-# speex, found by vgmstream's CMake: a missing one leaves its formats out)
-# and the two CELT versions FSB files use, which vgmstream's CMake fetches
-# from xiph.org and builds itself (static, their symbols renamed apart).
+# On Linux every codec is built into the library too, from pinned sources: vgmstream's
+# static mode (BUILD_STATIC) downloads and builds mpg123, Ogg, Vorbis, speex, FFmpeg (only
+# the parts vgmstream uses) and the two CELT versions FSB files use, so the library needs
+# nothing but the C library and never breaks when a distribution moves to other versions
+# of those (as foobar2000's vgmstream component carries its codec DLLs). patches/vgmstream.patch
+# makes that fit a shared library and keeps it free of GPL code: everything position-
+# independent, FFmpeg built without --enable-gpl (LGPL), Ogg, Vorbis and speex from source
+# even when the system has them, FFmpeg's own Opus decoder instead of the system's libopus.
+# Built on an old glibc (CI: Ubuntu 22.04), the library loads on any newer system.
 # vendor/vgmstream-build/link.txt holds the linker flags for what was built;
 # without it (no cmake, a failed build) Game Audio builds without vgmstream,
 # unless MMP_REQUIRE_VGMSTREAM is set (CI): then that stops the build, the
@@ -58,10 +63,16 @@ build_vgmstream() {
   local rev cm stamp jobs
   [[ -d $VGM_SRC/.git ]] || return 0
   rev=$(git -C "$VGM_SRC" rev-parse HEAD)
-  stamp="$rev $(cksum < tools/vgmstream.sh | cut -d' ' -f1)"
+  # (Where it's built too: link.txt holds absolute paths.)
+  stamp="$rev $(cksum < tools/vgmstream.sh | cut -d' ' -f1) $(cksum < patches/vgmstream.patch | cut -d' ' -f1) $PWD"
   [[ -f $VGM_OUT/link.txt && $(cat "$VGM_OUT/.stamp" 2>/dev/null) == "$stamp" ]] && return 0
   rm -rf "$VGM_OUT"
   mkdir -p "$VGM_OUT"
+  # The patch, once (a checkout fetched anew has it again).
+  if ! git -C "$VGM_SRC" apply --reverse --check "$PWD/patches/vgmstream.patch" 2>/dev/null; then
+    git -C "$VGM_SRC" apply "$PWD/patches/vgmstream.patch" ||
+      { vgm_skip "patches/vgmstream.patch doesn't apply to vgmstream: building without it."; return 0; }
+  fi
   if ! cm=$(vgm_cmake); then
     vgm_skip "cmake not found: building without vgmstream (game audio formats won't play)."
     return 0
@@ -91,33 +102,32 @@ build_vgmstream() {
   else
     local gen=()
     command -v ninja >/dev/null 2>&1 && gen=(-G Ninja)
-    if ! vgm_run "configuring" 10 "$cm" -S "$VGM_SRC" -B "$VGM_OUT" "${gen[@]}" -DCMAKE_BUILD_TYPE=Release "${common[@]}"; then
+    if ! vgm_run "configuring" 10 "$cm" -S "$VGM_SRC" -B "$VGM_OUT" "${gen[@]}" -DCMAKE_BUILD_TYPE=Release \
+           "${common[@]}" -DBUILD_STATIC=ON -DCMAKE_POSITION_INDEPENDENT_CODE=ON; then
       vgm_skip "vgmstream failed to configure ($VGM_OUT.log): building without it."
       return 0
     fi
-    local targets=(libvgmstream)
-    [[ $(vgm_flag USE_CELT) == ON ]] && targets+=(CELT_0061_MAKE CELT_0110_MAKE)
-    if ! vgm_run "compiling" 40 "$cm" --build "$VGM_OUT" -j "$jobs" --target "${targets[@]}"; then
-      if [[ $(vgm_flag USE_CELT) == ON ]] &&  # CELT's download failed, say: without it
-         vgm_run "configuring (no CELT)" 60 "$cm" -S "$VGM_SRC" -B "$VGM_OUT" -DUSE_CELT=OFF &&
-         vgm_run "compiling (no CELT)" 70 "$cm" --build "$VGM_OUT" -j "$jobs" --target libvgmstream; then
-        pb_log "WARNING: vgmstream built without CELT (some FSB files won't play): see $VGM_OUT.log."
-      else
-        vgm_skip "vgmstream failed to build ($VGM_OUT.log): building without it."
+    if ! vgm_run "compiling" 40 "$cm" --build "$VGM_OUT" -j "$jobs" --target libvgmstream ogg vorbis \
+           vorbisfile MPEG_MAKE FFMPEG_MAKE SPEEX_MAKE CELT_0061_MAKE CELT_0110_MAKE; then
+      vgm_skip "vgmstream failed to build ($VGM_OUT.log): building without it."
+      return 0
+    fi
+    # What was built, in link order: vgmstream, then each codec before what it calls.
+    local d=$PWD/$VGM_OUT/dependencies f flags=()
+    for f in "$PWD/$VGM_OUT/src/libvgmstream.a" \
+             "$d/celt-0061/libcelt/.libs/libcelt.a" "$d/celt-0110/libcelt/.libs/libcelt0.a" \
+             "$d/mpg123/src/libmpg123/.libs/libmpg123.a" \
+             "$d/vorbis/lib/libvorbisfile.a" "$d/vorbis/lib/libvorbis.a" "$d/ogg/libogg.a" \
+             "$d/ffmpeg/bin/usr/local/lib/libavformat.a" "$d/ffmpeg/bin/usr/local/lib/libavcodec.a" \
+             "$d/ffmpeg/bin/usr/local/lib/libswresample.a" "$d/ffmpeg/bin/usr/local/lib/libavutil.a" \
+             "$d/speex/libspeex/.libs/libspeex.a"; do
+      if [[ ! -f $f ]]; then
+        vgm_skip "vgmstream's build made no ${f#"$PWD"/}: building without it."
         return 0
       fi
-    fi
-    # What was built, in link order: vgmstream before the libraries it calls.
-    local flags=("\"$PWD/$VGM_OUT/src/libvgmstream.a\"")
-    if [[ $(vgm_flag USE_CELT) == ON ]]; then
-      flags+=("\"$PWD/$VGM_OUT/dependencies/celt-0061/libcelt/.libs/libcelt.a\""
-              "\"$PWD/$VGM_OUT/dependencies/celt-0110/libcelt/.libs/libcelt0.a\"")
-    fi
-    [[ $(vgm_flag USE_MPEG) == ON ]] && flags+=(-lmpg123)
-    [[ $(vgm_flag USE_VORBIS) == ON ]] && flags+=(-lvorbisfile -lvorbis -logg)
-    [[ $(vgm_flag USE_FFMPEG) == ON ]] && flags+=(-lavformat -lavcodec -lavutil -lswresample)
-    [[ $(vgm_flag USE_SPEEX) == ON ]] && flags+=(-lspeex)
-    flags+=(-lm)
+      flags+=("\"$f\"")
+    done
+    flags+=(-lm -lpthread)
     echo "${flags[*]}" > "$VGM_OUT/link.txt"
   fi
   echo "$stamp" > "$VGM_OUT/.stamp"

@@ -1,4 +1,4 @@
-# Builds Game Audio on every push, on Linux (Arch) and Windows (Visual Studio),
+# Builds Game Audio on every push, on Linux (Ubuntu 22.04) and Windows (Visual Studio),
 # with vgmstream required (MMP_REQUIRE_VGMSTREAM): each build's release zip
 # (./build.sh dist) is attached to the run; pushing a v* tag also publishes a
 # GitHub Release with both, its notes the annotated tag's message.
@@ -11,17 +11,29 @@ on:
   workflow_dispatch:
 
 jobs:
+  # Built on an old glibc (Ubuntu 22.04: 2.35), so the library loads on any newer system
+  # and in Majestic's AppImage; its codecs are built from source into it (tools/vgmstream.sh),
+  # so it needs nothing else: checked below.
   linux:
     runs-on: ubuntu-latest
-    container: docker.io/library/archlinux:latest
+    container: docker.io/library/ubuntu:22.04
     steps:
-      - uses: actions/checkout@v4
       - name: Dependencies
-        run: pacman -Syu --noconfirm --needed base-devel git nim cmake mpg123 libvorbis ffmpeg speex zip
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -q
+          apt-get install -y -q build-essential cmake git autoconf automake libtool pkg-config nasm curl xz-utils ca-certificates zip
+          curl -fsSL https://nim-lang.org/download/nim-2.2.10-linux_x64.tar.xz | tar -xJ -C /opt
+          echo /opt/nim-2.2.10/bin >> "$GITHUB_PATH"
+      - uses: actions/checkout@v4
       - name: Build
         run: ./build.sh dist
         env:
           MMP_REQUIRE_VGMSTREAM: 1
+      - name: Needs only the C library
+        run: |
+          readelf -d gameaudio.so | grep NEEDED
+          ! readelf -d gameaudio.so | grep NEEDED | grep -vE '\[(libc|libm|libmvec|libpthread|libdl|ld-linux-x86-64)\.so'
       - uses: actions/upload-artifact@v4
         with:
           name: linux

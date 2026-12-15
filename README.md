@@ -12,9 +12,12 @@ Majestic's releases bundle it. To build it yourself:
 ./build.sh dist     # and the release zip in dist/
 ```
 
-It needs git, Nim 2.2 and cmake; on Linux mpg123, libvorbis, FFmpeg and speex
-(vgmstream's codecs); on Windows Visual Studio. `deps.lock` pins what it fetches:
-vgmstream, and the plugin interface's Nim side from Majestic's repository.
+It needs git, Nim 2.2 and cmake; on Linux autotools, pkg-config and nasm too; on
+Windows Visual Studio. `deps.lock` pins what it fetches: vgmstream, and the plugin
+interface's Nim side from Majestic's repository. On Linux vgmstream's codecs
+(mpg123, Ogg, Vorbis, speex, CELT and FFmpeg's few parts it uses) are built from
+their sources into the library, so it doesn't depend on the system's versions;
+on Windows they're the DLLs vgmstream ships, beside it.
 Cloned into a Majestic checkout as `plugins/gameaudio`, it builds against that
 checkout's interface instead, and `make run` there loads it.
 

@@ -6,9 +6,10 @@
 # The plugin interface's Nim side (sdk/) comes from Majestic Media Player: the player
 # tree's own when this folder is its plugins/gameaudio, else the commit deps.lock pins;
 # MMP_SDK names another. NIM names the compiler (nim), NIMFLAGS adds flags (the
-# player's make asan). Needs git, nim and cmake; on Linux mpg123, libvorbis, FFmpeg
-# and speex for vgmstream's codecs; on Windows Visual Studio. MMP_REQUIRE_VGMSTREAM:
-# a failed vgmstream build stops the build (CI) instead of leaving its formats out.
+# player's make asan). Needs git, nim and cmake; on Linux autotools, pkg-config and nasm
+# too (vgmstream's codecs are built from source into the library: tools/vgmstream.sh);
+# on Windows Visual Studio. MMP_REQUIRE_VGMSTREAM: a failed vgmstream build stops the
+# build (CI) instead of leaving its formats out.
 set -euo pipefail
 cd "$(dirname "$0")"
 ID=gameaudio
@@ -73,6 +74,9 @@ build() {
     "$NIM" c "${flags[@]}" --path:"$sdk" --passC:-fvisibility=hidden \
       --passL:-Wl,--version-script="$sdk/exports.map" \
       --nimcache:"${XDG_CACHE_HOME:-$HOME/.cache}/nim/mmp-plugin-${ID}_r" ${NIMFLAGS:-} -o:"$ID.so" src/lib.nim
+    # The codecs built in carry their symbols: 17 MB, 7 without (unless NIMFLAGS asks for a
+    # debugger's: the player's make asan).
+    if [[ ${NIMFLAGS:-} != *debugger* ]] && command -v strip >/dev/null; then strip --strip-unneeded "$ID.so"; fi
   fi
 }
 
@@ -102,11 +106,8 @@ dist() {
   mkdir -p "$dir/licenses"
   cp manifest.json "$lib" "$dir/"
   cp LICENSE "$dir/licenses/Game-Audio.txt"
-  cp licenses/README.txt licenses/vgmstream.txt licenses/CELT.txt "$dir/licenses/"
-  if [[ ${OS:-} == Windows_NT ]]; then
-    cp "${VGM_DLLS[@]}" "$dir/"
-    cp licenses/windows/* "$dir/licenses/"
-  fi
+  cp licenses/*.txt "$dir/licenses/"  # vgmstream's and its codecs' (built in on Linux, DLLs on Windows)
+  if [[ ${OS:-} == Windows_NT ]]; then cp "${VGM_DLLS[@]}" "$dir/"; fi
   (cd dist && if [[ ${OS:-} == Windows_NT ]]; then sevenzip a -bso0 "majestic-$ID-$version-$os.zip" "$ID"
               else zip -qr "majestic-$ID-$version-$os.zip" "$ID"; fi)
   echo "Made dist/majestic-$ID-$version-$os.zip" >&2

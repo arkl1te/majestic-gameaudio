@@ -1,0 +1,108 @@
+diff --git a/cmake/dependencies/ffmpeg.cmake b/cmake/dependencies/ffmpeg.cmake
+index 71e92fe..7bcfd40 100644
+--- a/cmake/dependencies/ffmpeg.cmake
++++ b/cmake/dependencies/ffmpeg.cmake
+@@ -53,10 +53,7 @@ if(USE_FFMPEG)
+ 		set(USE_FFMPEG_LIBOPUS OFF)
+ 		if(NOT EMSCRIPTEN)
+ 			find_package(PkgConfig REQUIRED)
+-			pkg_check_modules(PC_OPUS QUIET opus>=1.1)
+-			if(PC_OPUS_FOUND)
+-				set(USE_FFMPEG_LIBOPUS ON)
+-			endif()
++			# FFmpeg's own Opus decoder, not the system's libopus (Majestic's Game Audio)
+ 		endif()
+ 
+ 		FetchDependency(FFMPEG
+@@ -89,8 +86,9 @@ if(USE_FFMPEG)
+ 			set(FFMPEG_CONF_ARGS
+ 				--enable-static
+ 				--disable-shared
+-				--enable-gpl
++				--disable-gpl
+ 				--disable-version3
++				--enable-pic
+ 				--disable-programs
+ 				--disable-doc
+ 				--disable-avdevice
+diff --git a/cmake/dependencies/mpg123.cmake b/cmake/dependencies/mpg123.cmake
+index e2d52be..16c0beb 100644
+--- a/cmake/dependencies/mpg123.cmake
++++ b/cmake/dependencies/mpg123.cmake
+@@ -40,6 +40,7 @@ if(NOT WIN32 AND USE_MPEG)
+ 			set(MPEG_CONFIGURE
+ 				--enable-static
+ 				--disable-shared
++				--with-pic
+ 				CC="${CMAKE_C_COMPILER}"
+ 				AR="${CMAKE_AR}"
+ 				RANLIB="${CMAKE_RANLIB}"
+diff --git a/cmake/dependencies/ogg.cmake b/cmake/dependencies/ogg.cmake
+index a282db5..70671bf 100644
+--- a/cmake/dependencies/ogg.cmake
++++ b/cmake/dependencies/ogg.cmake
+@@ -1,15 +1,15 @@
+ if(NOT WIN32 AND USE_VORBIS)
+-	if(NOT OGG_PATH)
++	if(NOT OGG_PATH AND NOT BUILD_STATIC)
+ 		find_package(Ogg QUIET)
+ 		
+ 		if(OGG_FOUND)
+ 			set(OGG_SOURCE "(system)")
+ 		endif()
+ 	endif()
+-	if(OGG_PATH OR NOT OGG_FOUND)
++	if(OGG_PATH OR BUILD_STATIC OR NOT OGG_FOUND)
+ 		FetchDependency(OGG
+ 			DIR ogg
+-			GIT_REPOSITORY https://gitlab.xiph.org/xiph/ogg
++			GIT_REPOSITORY https://github.com/xiph/ogg
+ 			GIT_TAG fa80aae9d50096160f2b56ada35527d7aee3f746
+ 			GIT_UNSHALLOW ON
+ 		)
+diff --git a/cmake/dependencies/speex.cmake b/cmake/dependencies/speex.cmake
+index fe5a2d9..596ae49 100644
+--- a/cmake/dependencies/speex.cmake
++++ b/cmake/dependencies/speex.cmake
+@@ -1,15 +1,15 @@
+ if(NOT WIN32 AND USE_SPEEX)
+-	if(NOT SPEEX_PATH)
++	if(NOT SPEEX_PATH AND NOT BUILD_STATIC)
+ 		find_package(Speex QUIET)
+ 		
+ 		if(Speex_FOUND)
+ 			set(SPEEX_SOURCE "(system)")
+ 		endif()
+ 	endif()
+-	if(SPEEX_PATH OR NOT Speex_FOUND)
++	if(SPEEX_PATH OR BUILD_STATIC OR NOT Speex_FOUND)
+ 		FetchDependency(SPEEX
+ 			DIR speex
+-			GIT_REPOSITORY https://gitlab.xiph.org/xiph/speex
++			GIT_REPOSITORY https://github.com/xiph/speex
+ 			GIT_TAG Speex-1.2.1
+ 		)
+ 		
+diff --git a/cmake/dependencies/vorbis.cmake b/cmake/dependencies/vorbis.cmake
+index a966602..3336c79 100644
+--- a/cmake/dependencies/vorbis.cmake
++++ b/cmake/dependencies/vorbis.cmake
+@@ -1,15 +1,15 @@
+ if(NOT WIN32 AND USE_VORBIS)
+-	if(NOT VORBIS_PATH)
++	if(NOT VORBIS_PATH AND NOT BUILD_STATIC)
+ 		find_package(VorbisFile QUIET)
+ 		
+ 		if(VORBISFILE_FOUND)
+ 			set(VORBIS_SOURCE "(system)")
+ 		endif()
+ 	endif()
+-	if(VORBIS_PATH AND (OGG_PATH OR OGG_FOUND) OR NOT VORBISFILE_FOUND)
++	if(VORBIS_PATH AND (OGG_PATH OR OGG_FOUND) OR BUILD_STATIC OR NOT VORBISFILE_FOUND)
+ 		FetchDependency(VORBIS
+ 			DIR vorbis
+-			GIT_REPOSITORY https://gitlab.xiph.org/xiph/vorbis
++			GIT_REPOSITORY https://github.com/xiph/vorbis
+ 			GIT_TAG 2eac96b03ff67953354cb0a649c08aa3a23267ef
+ 			GIT_UNSHALLOW ON
+ 		)
