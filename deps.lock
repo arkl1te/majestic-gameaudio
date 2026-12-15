@@ -1,0 +1,6 @@
+# name url commit [paths]: fetched by build.sh into vendor/<name>, at that commit.
+# majestic: Majestic Media Player, its sdk/ alone (the plugin interface's Nim side); not
+#   fetched when this folder is the player's plugins/gameaudio (the player's own is used).
+# vgmstream: release r2168, a C library built by tools/vgmstream.sh.
+majestic  https://github.com/arkl1te/majestic-media-player d96d306c29fb3d96ccc8a65d857e2f8975106e20 /sdk/
+vgmstream https://github.com/vgmstream/vgmstream d9875b1fff307e4759dfb85e49e3d5e6fb196f7c

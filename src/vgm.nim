@@ -22,8 +22,8 @@ import vgmexts
 when isMainModule: import std/sequtils
 
 const
-  LinkFile = currentSourcePath.parentDir / ".." / ".." / ".." / "vendor" / "vgmstream-build" / "link.txt"
-  IncludeDir = currentSourcePath.parentDir / ".." / ".." / ".." / "vendor" / "vgmstream" / "src"
+  LinkFile = currentSourcePath.parentDir / ".." / "vendor" / "vgmstream-build" / "link.txt"
+  IncludeDir = currentSourcePath.parentDir / ".." / "vendor" / "vgmstream" / "src"
   Linked* = fileExists(LinkFile) and not defined(noVgmstream)
     ## vgmstream built (tools/vgmstream.sh) and linked in
 

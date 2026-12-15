@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds libvgmstream (vendor/vgmstream, pinned in deps.lock), the decoder of
-# game audio formats (plugins/gameaudio/src/vgm.nim), as a static library Game Audio's
-# library links in: vendor/vgmstream-build. Sourced by tools/build.sh, which builds it
+# game audio formats (src/vgm.nim), as a static library Game Audio's
+# library links in: vendor/vgmstream-build. Sourced by build.sh, which builds it
 # again only when the pinned commit or this script changes.
 #
 # Its codecs come from the system's libraries (mpg123, libvorbis, FFmpeg,
@@ -13,7 +13,7 @@
 # unless MMP_REQUIRE_VGMSTREAM is set (CI): then that stops the build, the
 # end of vgmstream's build log shown.
 #
-# On Windows (tools/windows.sh) MSVC builds it (the newest Visual Studio
+# On Windows (Git Bash) MSVC builds it (the newest Visual Studio
 # cmake finds: CI's moved from 2022 to 2026), linking the codec DLLs
 # vgmstream ships in ext_libs/dll-x64 through import libraries made from
 # their .def files.
@@ -82,7 +82,7 @@ build_vgmstream() {
       vgm_skip "vgmstream failed to build ($VGM_OUT.log): building without it."
       return 0
     fi
-    # Import libraries for the DLLs the player then ships beside itself.
+    # Import libraries for the DLLs the plugin then ships beside itself.
     local libs=("$VGM_OUT/src/Release/libvgmstream.lib") l
     for l in libmpg123-0 libvorbis avcodec avformat avutil swresample libcelt-0061 libcelt-0110 libspeex-1; do
       [[ -f $VGM_OUT/ext_libs/$l.lib ]] && libs+=("$VGM_OUT/ext_libs/$l.lib")

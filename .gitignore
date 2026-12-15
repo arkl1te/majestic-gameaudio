@@ -1,0 +1,8 @@
+# Fetched and built by build.sh
+/vendor/
+/dist/
+/gameaudio.so
+/*.dll
+/*.lib
+/*.exp
+*.pdb
